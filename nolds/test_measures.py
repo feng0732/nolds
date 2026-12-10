@@ -543,6 +543,75 @@ class TestNoldsSampEn(unittest.TestCase):
     self.assertAlmostEqual(0.15, sy, delta=0.05)
     self.assertAlmostEqual(0.25, sz, delta=0.05)
 
+  def test_sampen_default_tolerance_scale_invariant(self):
+    """The default tolerance is derived from the data scale and must be
+    invariant under a change of amplitude units.
+
+    Multiplying the same quantized signal by an extremely large factor used
+    to make ``np.std`` overflow (tolerance became inf, every pair matched
+    and sampen became 0), while an extremely small factor made the squared
+    deviations underflow (std and tolerance became 0, no pair matched and
+    sampen became nan). For all scales at which the amplitudes are still
+    representable as float64 the match counts and the entropy must stay
+    exactly (counts) and numerically identical (entropy diff <= 1e-10).
+    """
+    data = datasets.load_qrandom()[:1000]
+    scales = [1e-300, 1e-200, 1e-100, 1e-10, 1.0, 1e10, 1e100, 1e200, 1e300]
+    for emb_dim in [2, 3]:
+      se_ref, counts_ref, _ = nolds.sampen(
+          data, emb_dim=emb_dim, debug_data=True)
+      for scale in scales:
+        with self.subTest(emb_dim=emb_dim, scale=scale):
+          scaled = data * scale
+          self.assertTrue(np.all(np.isfinite(scaled)))
+          se, counts, _ = nolds.sampen(
+              scaled, emb_dim=emb_dim, debug_data=True)
+          # matching statistics must not change at all
+          self.assertEqual(list(counts), list(counts_ref))
+          # the entropy must agree to the required absolute precision
+          self.assertAlmostEqual(se, se_ref, delta=1e-10)
+
+  def test_sampen_scale_invariant_quantized_signal(self):
+    """Scale invariance for a small hand-written quantized signal and the
+    closed-interval matching mode."""
+    data = np.array([0, 1, 5, 4, 1, 0, 1, 5, 3], dtype=float)
+    se_ref, counts_ref, _ = nolds.sampen(
+        data, emb_dim=2, closed=True, debug_data=True)
+    for scale in [1e-200, 1e-100, 1e-50, 1e50, 1e100, 1e200]:
+      with self.subTest(scale=scale):
+        se, counts, _ = nolds.sampen(
+            data * scale, emb_dim=2, closed=True, debug_data=True)
+        self.assertEqual(list(counts), list(counts_ref))
+        self.assertAlmostEqual(se, se_ref, delta=1e-10)
+
+  def test_sampen_explicit_tolerance_keeps_input_units(self):
+    """An explicit tolerance is interpreted in the units of the input data
+    and is not rescaled automatically. Scaling data and tolerance by the
+    same unit factor therefore preserves the result and the raw diagnostic
+    distances, while scaling only the data changes the threshold meaning."""
+    data = np.array([1, 2, 1, 2.4, 1, 4], dtype=float)
+    tol = 0.5
+    se_ref, counts_ref, dists_ref = nolds.sampen(
+        data, emb_dim=1, tolerance=tol, debug_data=True)
+    self.assertAlmostEqual(se_ref, -np.log(2.0 / 4), delta=0.01)
+    for scale in [1e-6, 1e6, 1e-200, 1e200]:
+      with self.subTest(scale=scale):
+        se, counts, dists = nolds.sampen(
+            data * scale, emb_dim=1, tolerance=tol * scale,
+            debug_data=True)
+        self.assertEqual(list(counts), list(counts_ref))
+        self.assertAlmostEqual(se, se_ref, delta=1e-10)
+        # diagnostic distances are reported in the (scaled) input units
+        for d_scaled, d_ref in zip(dists, dists_ref):
+          self.assertTrue(np.allclose(
+              np.asarray(d_scaled), np.asarray(d_ref) * scale,
+              rtol=1e-12, atol=0))
+    # keeping the old tolerance value while scaling the data means the
+    # threshold is now 0.5 in the new units -> effectively no m+1 matches
+    with self.assertWarns(RuntimeWarning):
+      se = nolds.sampen(data * 1e200, emb_dim=1, tolerance=tol)
+    self.assertTrue(np.isinf(se))
+
 
 class RegressionTests(unittest.TestCase):
   """Regression tests for main algorithms.

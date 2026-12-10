@@ -696,6 +696,41 @@ def plot_dists(dists, tolerance, m, title=None, fname=None):
   plt.close()
 
 
+def _scale_robust_std(data, ddof=1):
+  """
+  Compute the standard deviation of ``data`` without scale-induced
+  overflow or underflow.
+
+  ``np.std`` estimates the variance from squared deviations from the mean.
+  For amplitudes at the extremes of the floating point range these squares
+  can overflow to ``inf`` (very large amplitudes) or underflow to ``0``
+  (very small amplitudes), which makes a default tolerance derived from the
+  standard deviation depend on the chosen amplitude unit.
+
+  To avoid this, the data is divided by its maximum absolute value first,
+  so that all values lie in ``[-1, 1]`` and the squared deviations stay in
+  a safe range. The standard deviation of the normalized data is then
+  multiplied by the same scale factor to obtain the standard deviation in
+  the original units. The normalization factor is the amplitude scale of
+  the data itself, so the result is invariant under a change of amplitude
+  units up to ordinary floating point rounding.
+
+  For data on a normal scale this is numerically equivalent to
+  ``np.std(data, ddof=ddof)``; for the integer quantized dataset used by
+  the regression tests the returned value is bit-identical.
+  """
+  values = np.asarray(data, dtype=np.float64)
+  if values.size == 0:
+    return np.std(values, ddof=ddof)
+  scale = np.max(np.abs(values))
+  if not np.isfinite(scale) or scale == 0:
+    # all values are zero (or the data contains non-finite values):
+    # keep the original computation and its behavior
+    return np.std(values, ddof=ddof)
+  std_normalized = np.std(values / scale, ddof=ddof)
+  return std_normalized * scale
+
+
 def sampen(data, emb_dim=2, tolerance=None, lag=1, dist=rowwise_chebyshev,
            closed=False, debug_plot=False, debug_data=False, plot_file=None):
   """
@@ -738,7 +773,12 @@ def sampen(data, emb_dim=2, tolerance=None, lag=1, dist=rowwise_chebyshev,
     tolerance (float):
       distance threshold for two template vectors to be considered equal
       (default: 0.2 * std(data) at emb_dim = 2, corrected for dimension effect
-      for other values of emb_dim)
+      for other values of emb_dim). The default tolerance is derived from a
+      scale-normalized standard deviation, so the result is invariant under
+      a change of amplitude units (e.g. multiplying the data by a very large
+      or very small conversion factor) as long as the values are still
+      representable as floating point numbers. An explicitly given tolerance
+      is always interpreted in the units of ``data`` and is not rescaled.
     lag (int):
       delay for the delay embedding
     dist (function (2d-array, 1d-array) -> 1d-array):
@@ -781,7 +821,17 @@ def sampen(data, emb_dim=2, tolerance=None, lag=1, dist=rowwise_chebyshev,
     #    distribution
     # 4. 0.1164 is used as a factor to ensure that tolerance == std * 0.2 for
     #    emb_dim == 2
-    tolerance = np.std(data, ddof=1) * 0.1164 * (0.5627 * np.log(emb_dim) + 1.3334)
+    # The standard deviation is computed in a scale-normalized coordinate
+    # system (see _scale_robust_std), so multiplying the signal by a unit
+    # conversion factor - even an extremely large or small one - does not
+    # make the default tolerance overflow or underflow. The resulting
+    # tolerance is still expressed in the units of the input data. An
+    # explicitly provided tolerance is used as-is and is never rescaled.
+    tolerance = (
+      _scale_robust_std(data, ddof=1)
+      * 0.1164
+      * (0.5627 * np.log(emb_dim) + 1.3334)
+    )
   n = len(data)
 
   # build matrix of "template vectors"

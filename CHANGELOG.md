@@ -10,6 +10,18 @@ and this project adheres to [Semantic Versioning](http://semver.org/).
 ### Changed
 ### Fixed
 
+* `sampen` no longer depends on the amplitude units of the input when the
+  default tolerance is used. The standard deviation behind the default
+  tolerance is now computed on a scale-normalized copy of the data, so
+  extremely large or small amplitudes (e.g. a quantized signal converted to
+  units with factors of `1e±200`) can no longer make the tolerance overflow
+  to infinity (all pairs match, sample entropy becomes `0`) or underflow to
+  zero (no pairs match, sample entropy becomes `NaN`). Match counts and
+  entropy are unchanged across amplitude scales to within `1e-10` for all
+  still representable amplitudes. Explicitly provided tolerances continue to
+  be interpreted in the units of the input data, and distance calculations
+  and debug output are unchanged.
+
 ## [0.6.2]
 
 ### Fixed
