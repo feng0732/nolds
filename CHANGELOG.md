@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](http://semver.org/).
 ## [Unreleased]
 
 ### Added
+
+* Support for the zero order `q = 0` in `mfhurst_b`, `mfhurst_dm`, and the
+  reference function `_genhurst`. The generalized Hurst exponent at `q = 0`
+  was previously undefined because the moment ratio is divided by `q`. It is
+  now defined through the continuous `q -> 0` limit (the logarithm of the
+  geometric mean of the non-zero increments), so the result is continuous
+  with the estimates from both sides of zero. Orders very close to zero are
+  evaluated in log space with a log-sum-exp scheme and a Taylor expansion
+  around `q = 0` to keep them numerically stable. Zero increments (stationary
+  signal segments) are excluded from the average, which also makes the
+  statistic invariant under time reversal.
+
 ### Changed
 ### Fixed
 

@@ -671,6 +671,151 @@ class RegressionTests(unittest.TestCase):
     self.assertAlmostEqual(expected[0], h[0], places=14)
 
 
+class TestNoldsMfhurstQZero(unittest.TestCase):
+  """
+  Tests for zero-order support of the generalized Hurst exponent.
+
+  At q = 0 the power-mean definition of the height-height correlation is
+  formally undefined (0 * H_0), so H_0 is defined through its continuous
+  q -> 0 limit instead. These tests cover the continuity at zero, the
+  numerical stability of orders close to zero, the handling of stationary
+  signal segments and time reversal, and the compatibility of the debug
+  data with the existing orders.
+  """
+
+  def setUp(self):
+    np.random.seed(1234)
+    # a random walk has a well-defined generalized Hurst exponent near 0.5
+    self.walk = np.cumsum(np.random.randn(2000))
+
+  def _assert_continous_at_zero(self, hurst_fn):
+    """The estimate at q = 0 must match the limits from both sides (< 1e-4)."""
+    h0 = hurst_fn(self.walk, 0.0)
+    self.assertTrue(np.isfinite(h0))
+    for q in [1e-4, 1e-6, 1e-8, 1e-10, 1e-12,
+              -1e-12, -1e-10, -1e-8, -1e-6, -1e-4]:
+      self.assertAlmostEqual(
+        h0, hurst_fn(self.walk, q), delta=1e-4,
+        msg="continuity violated for q = {}".format(q)
+      )
+
+  def test_mfhurst_b_qzero_continuity(self):
+    """Test hypothesis: mfhurst_b H(0) is continuous with H(q) from both sides."""
+    self._assert_continous_at_zero(
+      lambda d, q: nolds.mfhurst_b(d, qvals=[q], fit="poly")[0]
+    )
+
+  def test_mfhurst_dm_qzero_continuity(self):
+    """Test hypothesis: mfhurst_dm H(0) is continuous with H(q) from both sides."""
+    self._assert_continous_at_zero(
+      lambda d, q: nolds.mfhurst_dm(d, qvals=[q], fit="poly")[0][0]
+    )
+
+  def test_genhurst_qzero_continuity(self):
+    """Test hypothesis: the reference _genhurst also supports q = 0 continuously."""
+    h0 = nolds._genhurst(self.walk, 0)
+    self.assertTrue(np.isfinite(h0))
+    for q in [1e-4, 1e-6, -1e-6, -1e-4]:
+      self.assertAlmostEqual(h0, nolds._genhurst(self.walk, q), delta=1e-4)
+
+  def test_qzero_no_runtime_warning(self):
+    """Test hypothesis: evaluating q = 0 does not emit divide/invalid warnings."""
+    with warnings.catch_warnings():
+      warnings.simplefilter("error", RuntimeWarning)
+      nolds.mfhurst_b(self.walk, qvals=[0], fit="poly")
+      nolds.mfhurst_dm(self.walk, qvals=[0], fit="poly")
+      nolds._genhurst(self.walk, 0)
+
+  def test_near_zero_orders_stable(self):
+    """Test hypothesis: non-zero orders arbitrarily close to zero stay finite."""
+    qvals = [1e-2, 1e-5, 1e-8, 1e-12, 0.0,
+             -1e-12, -1e-8, -1e-5, -1e-2]
+    hb = nolds.mfhurst_b(self.walk, qvals=qvals, fit="poly")
+    hd, sd = nolds.mfhurst_dm(self.walk, qvals=qvals, fit="poly")
+    self.assertTrue(np.all(np.isfinite(hb)))
+    self.assertTrue(np.all(np.isfinite(hd)))
+    self.assertTrue(np.all(np.isfinite(sd)))
+
+  def test_qzero_mixed_with_existing_orders(self):
+    """Test hypothesis: q = 0 can be requested together with other orders."""
+    qvals = [2, 1, 0.0, -1, -2]
+    hb = nolds.mfhurst_b(self.walk, qvals=qvals, fit="poly")
+    hd, sd = nolds.mfhurst_dm(self.walk, qvals=qvals, fit="poly")
+    self.assertEqual(hb.shape, (5,))
+    self.assertEqual(hd.shape, (5,))
+    self.assertTrue(np.all(np.isfinite(hb)))
+    self.assertTrue(np.all(np.isfinite(hd)))
+    # a single-order call still returns the same value as the mixed call
+    self.assertAlmostEqual(
+      nolds.mfhurst_b(self.walk, qvals=[0], fit="poly")[0], hb[2], places=12
+    )
+    self.assertAlmostEqual(
+      nolds.mfhurst_dm(self.walk, qvals=[0], fit="poly")[0][0], hd[2],
+      places=12
+    )
+
+  def _stationary_signal(self):
+    # a random walk with long flat (stationary) segments
+    base = np.cumsum(np.random.randn(600))
+    sig = np.concatenate([
+      base[:200], np.full(200, base[199]), base[200:] + 5.0
+    ])
+    sig[400:450] = sig[399]
+    return sig
+
+  def test_stationary_segments_qzero(self):
+    """Test hypothesis: zero increments are excluded, so flat segments are fine."""
+    sig = self._stationary_signal()
+    self.assertGreater(np.mean(sig[:-1] == sig[1:]), 0.1)
+    for q in [0.0, 1e-6, -1e-6, -1.0]:
+      hb = nolds.mfhurst_b(sig, qvals=[q], fit="poly")[0]
+      hd = nolds.mfhurst_dm(sig, qvals=[q], fit="poly")[0][0]
+      self.assertTrue(np.isfinite(hb), "mfhurst_b q={}".format(q))
+      self.assertTrue(np.isfinite(hd), "mfhurst_dm q={}".format(q))
+
+  def test_time_reversal_invariance_mfhurst_b(self):
+    """Test hypothesis: mfhurst_b gives identical results for reversed data.
+
+    The statistic only uses absolute increments |x_i - x_{i+d}| over all
+    pairs (excluding zeros), which is invariant under time reversal, and the
+    q = 0 geometric-mean extension follows the same definition.
+    """
+    sig = self._stationary_signal()
+    for q in [2, 1, 0.0, -1, -2, 1e-6, -1e-6]:
+      h_fwd = nolds.mfhurst_b(sig, qvals=[q], fit="poly")[0]
+      h_rev = nolds.mfhurst_b(sig[::-1].copy(), qvals=[q], fit="poly")[0]
+      self.assertAlmostEqual(h_fwd, h_rev, places=12)
+
+  def test_genhurst_agrees_with_mfhurst_dm_at_zero(self):
+    """Test hypothesis: both Di Matteo implementations share the q = 0 definition."""
+    h_dm = nolds.mfhurst_dm(self.walk, qvals=[0], fit="poly")[0][0]
+    h_gh = nolds._genhurst(self.walk, 0)
+    self.assertAlmostEqual(h_dm, h_gh, places=12)
+
+  def test_debug_data_qzero_format(self):
+    """Test hypothesis: debug data keeps its historical format with q = 0."""
+    qvals = [1, 0.0, -1]
+    hb, (xb, yb, pb) = nolds.mfhurst_b(
+      self.walk, qvals=qvals, fit="poly", debug_data=True
+    )
+    self.assertEqual(yb.shape, (len(xb), 3))
+    self.assertEqual(np.array(pb).shape, (3, 2))
+    self.assertTrue(np.all(np.isfinite(yb)))
+    # for q = 0 the raw fitted slope directly equals H_0
+    self.assertAlmostEqual(pb[1][0], hb[1], places=12)
+    # for q != 0 the raw slope equals q * H_q (historical convention)
+    self.assertAlmostEqual(pb[0][0] / qvals[0], hb[0], places=12)
+    self.assertAlmostEqual(pb[2][0] / qvals[2], hb[2], places=12)
+
+    hd, sd, (xd, yd, pd) = nolds.mfhurst_dm(
+      self.walk, qvals=qvals, fit="poly", debug_data=True
+    )
+    self.assertEqual(yd.shape, (len(xd), 3))
+    self.assertEqual(np.array(pd).shape, (3, 2))
+    self.assertTrue(np.all(np.isfinite(yd)))
+    self.assertTrue(np.all(np.isfinite(pd)))
+
+
 class PreviousDefectTests(unittest.TestCase):
   """Tests that ensure that a previous bug doesn't come back at some point."""
 

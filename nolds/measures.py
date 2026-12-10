@@ -1397,6 +1397,137 @@ def hurst_rs(data, nvals=None, fit="RANSAC", debug_plot=False,
 # NOTE: probably not needed, since mfhurst_b is already pretty reliable
 
 
+# Numerically stable threshold below which the q-th order moments are
+# evaluated in log space (see _log_abs_moment) rather than by taking a
+# floating-point power directly. The same boundary is used to switch the
+# Hurst fitting to the Taylor expansion around q = 0 (see
+# _fit_hurst_at_q), because above it the direct method stays
+# well-conditioned while below it floating-point roundoff starts to
+# dominate the q-th order term.
+_GENHURST_TINY_Q = 1e-4
+# The finite-difference step must be well-conditioned itself (i.e. larger
+# than _GENHURST_TINY_Q so that the two auxiliary orders use the direct path)
+# while still small enough that the central difference approximates the
+# derivative at q = 0 accurately.
+_GENHURST_FD_STEP = 1e-3
+
+
+def _logsumexp(a):
+  """
+  Numerically stable computation of ``log(sum(exp(a)))``.
+
+  Uses the identity ``log(sum(exp(a_i))) = m + log(sum(exp(a_i - m)))`` with
+  ``m = max(a)`` to avoid overflow or underflow for arrays with a large value
+  range.
+  """
+  a = np.asarray(a, dtype=np.float64)
+  m = np.max(a)
+  if not np.isfinite(m):
+    return m
+  return m + np.log(np.sum(np.exp(a - m)))
+
+
+def _log_abs_moment(x, q):
+  """
+  Computes the logarithm of the (absolute) q-th order moment of ``x`` in a
+  numerically stable way that also covers the otherwise undefined order q = 0.
+
+  Zero entries are excluded from the average. This matches the convention
+  already used for finite orders in ``mfhurst_b``: stationary segments of the
+  input (where consecutive values are identical) do not contribute to the
+  height-height correlation instead of corrupting it (they would produce
+  ``0 ** q`` for positive q and an infinite value for negative q).
+
+  For q != 0 this returns
+
+    log( mean( |x_i| ** q ) over x_i != 0 )
+
+  and for q = 0 the continuous q -> 0 limit
+
+    log( (prod |x_i|) ** (1/n) ) = mean( log(|x_i|) )
+
+  which is the logarithm of the geometric mean. Since the calculation only
+  uses absolute values and excludes zero entries, the result is identical for
+  a signal and its time-reversed counterpart.
+
+  Args:
+    x (array-like of float):
+      input values (typically absolute increments of a time series)
+    q (float):
+      moment order, may be zero
+
+  Returns:
+    float:
+      logarithm of the q-th moment, or ``-inf`` if no non-zero entries exist
+  """
+  x = np.asarray(x, dtype=np.float64)
+  x = x[np.where(x > 0)]
+  if len(x) == 0:
+    return -np.inf
+  log_x = np.log(x)
+  if q == 0:
+    # q -> 0 limit: log of the geometric mean
+    return np.mean(log_x)
+  # log(mean(x ** q)) = log(sum(exp(q * log(x)))) - log(n)
+  return _logsumexp(q * log_x) - np.log(len(x))
+
+
+def _fit_hurst_at_q(xvals, log_moments, q, fit="poly"):
+  """
+  Fits the generalized Hurst exponent H_q from log-log data in a numerically
+  stable way, including the otherwise undefined order q = 0.
+
+  ``log_moments`` must contain, for every entry of ``xvals`` (which holds the
+  logarithms of the distances), the value M_q = log(mean(|x| ** q)), i.e. the
+  logarithm of the q-th moment itself (not divided by q). The scaling law is
+
+    M_q(d) ~ q * H_q * log(d)          for q != 0
+    M_0(d) ~ H_0 * log(d)              for q = 0
+
+  For q = 0 the slope of the fitted line therefore already equals H_0. For
+  q != 0 the slope has to be divided by q, which becomes unreliable when |q|
+  is extremely small. In this regime H_q is obtained from the first-order
+  Taylor expansion around q = 0,
+
+    H_q ~= H_0 + q * (dH_q/dq)|_{q = 0}
+
+  where the derivative is estimated by a central finite difference between
+  the orders -_GENHURST_FD_STEP and +_GENHURST_FD_STEP. This makes H_q
+  continuous at q = 0 to machine precision while never dividing by the tiny
+  value of q itself.
+
+  Args:
+    xvals (array-like of float):
+      logarithms of the distances d
+    log_moments (dict):
+      mapping from order q (including 0 and +/- _GENHURST_FD_STEP when
+      needed) to arrays of values M_q aligned with ``xvals``
+    q (float):
+      order for which H_q shall be fitted
+
+  Kwargs:
+    fit (str):
+      fitting method forwarded to :func:`poly_fit` ('poly' or 'RANSAC')
+
+  Returns:
+    float:
+      fitted generalized Hurst exponent H_q
+  """
+  if q == 0:
+    return poly_fit(xvals, log_moments[0], 1, fit=fit)[0]
+  if abs(q) < _GENHURST_TINY_Q:
+    # first-order Taylor expansion around q = 0
+    slope0 = poly_fit(xvals, log_moments[0], 1, fit=fit)[0]
+    h = _GENHURST_FD_STEP
+    slope_p = poly_fit(xvals, log_moments[h], 1, fit=fit)[0]
+    slope_m = poly_fit(xvals, log_moments[-h], 1, fit=fit)[0]
+    # slope of M_h is h * H_h, hence (slope_p - slope_m) / (2 h) estimates
+    # the derivative dH_q/dq at q = 0
+    dH_dq = (slope_p / h - slope_m / h) / 2.0
+    return slope0 + q * dH_dq
+  return poly_fit(xvals, log_moments[q], 1, fit=fit)[0] / q
+
+
 def mfhurst_b(data, qvals=None, dists=None, fit='poly',
               debug_plot=False, debug_data=False, plot_file=None):
   """
@@ -1464,6 +1595,16 @@ def mfhurst_b(data, qvals=None, dists=None, fit='poly',
     should get a straight line with slope q H_q. This enables us to use a
     linear least squares algorithm to obtain H_q.
 
+    At q = 0 the relation above is formally undefined (0 * H_0), because the
+    power mean c_0(d) is identically 1 if zero increments are counted. We
+    therefore define H_0 through its continuous limit q -> 0, which is
+    well-defined when zero increments are excluded from the average. In this
+    case the limit of log(c_q(d)) / q as q -> 0 is the mean of the logarithms
+    of the non-zero increments, i.e. the logarithm of their geometric mean.
+    The slope of this quantity against log(d) directly yields H_0 and is
+    continuous with H_q from both sides of q = 0. Orders very close to zero
+    are evaluated in log space to keep them numerically stable as well.
+
     Note that we consider x as a discrete variable in the range 0 <= x < N.
     We can do this, because the actual sampling rate of our data series does
     not alter the result. After taking the logarithm any scaling factor delta_x
@@ -1481,7 +1622,9 @@ def mfhurst_b(data, qvals=None, dists=None, fit='poly',
 
   Kwargs:
     qvals (iterable of float or int):
-      values of q for which H_q should be calculated (default: [1])
+      values of q for which H_q should be calculated (default: [1]); q = 0
+      is supported and returns the continuous q -> 0 limit of H_q (see the
+      explanation above)
     dists (iterable of int):
       distances for which the height-height correlation should be calculated
       (determines the x-coordinates in the log-log plot)
@@ -1526,35 +1669,60 @@ def mfhurst_b(data, qvals=None, dists=None, fit='poly',
       "H(q) is not reliable for small time series ({} < 60)".format(len(data))
     )
 
-  def hhcorr(d, q):
+  def log_hhcorr(d, q):
     diffs = np.abs(data[:-d] - data[d:])
     diffs = diffs[np.where(diffs > 0)]
-    return np.mean(diffs ** q)
+    # M_q = log(mean(diffs ** q)); at q = 0 this is the continuous
+    # geometric-mean limit. The log-sum-exp implementation is stable for the
+    # whole value range of q, including orders arbitrarily close to zero.
+    return _log_abs_moment(diffs, q)
 
-  # calculate height-height correlations
-  corrvals = [hhcorr(d, q) for d in dists for q in qvals]
-  corrvals = np.array(corrvals, dtype=np.float64)
-  corrvals = corrvals.reshape(len(dists), len(qvals))
+  # The Taylor fallback for extremely small |q| needs the moments at q = 0
+  # and at +/- _GENHURST_FD_STEP in addition to the requested orders.
+  needed_qs = set(float(q) for q in qvals)
+  if any(q != 0 and abs(q) < _GENHURST_TINY_Q for q in qvals):
+    needed_qs.update([0.0, _GENHURST_FD_STEP, -_GENHURST_FD_STEP])
+  needed_qs = sorted(needed_qs)
+
+  # calculate logarithms M_q(d) of the height-height correlations; keeping
+  # the moments in log space avoids precision loss for orders close to zero
+  log_moments = {}
+  for q in needed_qs:
+    log_moments[q] = np.array(
+      [log_hhcorr(d, q) for d in dists], dtype=np.float64
+    )
 
   # line fitting
   xvals = np.log(dists)
-  yvals = np.log(corrvals)
-  polys = [
-    poly_fit(xvals, yvals[:, qi], 1, fit=fit)
-    for qi in range(len(qvals))
-  ]
-  H = np.array(polys)[:, 0] / qvals
+  H = np.zeros(len(qvals), dtype=np.float64)
+  for qi, q in enumerate(qvals):
+    H[qi] = _fit_hurst_at_q(xvals, log_moments, float(q), fit=fit)
+  if debug_plot or debug_data:
+    # polys preserve the historical debug format: the raw line coefficients
+    # [slope, intercept] of the fit to the log moments M_q. For q != 0 the
+    # slope equals q * H_q, while for q = 0 it directly equals H_0. The debug
+    # plot divides by q (with q = 0 treated as 1) separately.
+    polys = [
+      np.array(poly_fit(xvals, log_moments[float(q)], 1, fit=fit),
+               dtype=np.float64)
+      for q in qvals
+    ]
   if debug_plot:
     plot_reg_multiple(
       [xvals] * len(qvals),
-      [yvals[:, qi] / qvals[qi] for qi in range(len(qvals))],
-      [p / q for p, q in zip(polys, qvals)],
+      [
+        log_moments[float(q)] / (1.0 if q == 0 else float(q))
+        for q in qvals
+      ],
+      [p / (1.0 if q == 0 else float(q)) for p, q in zip(polys, qvals)],
       x_label="log(x)", y_label="$\\log(c_q(x)) / q$",
       data_labels=["q = %d" % q for q in qvals],
       reg_labels=["reg. line (H = {:.3f})".format(h) for h in H],
       fname=plot_file
     )
   if debug_data:
+    # preserve the historical debug format: yvals in the order of qvals
+    yvals = np.column_stack([log_moments[float(q)] for q in qvals])
     return H, (xvals, yvals, polys)
   else:
     return H
@@ -1588,6 +1756,7 @@ def _genhurst(S, q):
     # H = genhurst(S,q)
     # S is 1xT data series (T>50 recommended)
     # calculates H, specifies the exponent q
+    # q = 0 is supported and yields the continuous q -> 0 limit of H(q)
     #
     # example:
     #   generalized Hurst exponent for a random vector
@@ -1631,7 +1800,19 @@ def _genhurst(S, q):
             ddVd = dV - cc1
             VVVd = VV - np.multiply(cc1, np.arange(1, N+1, dtype=np.float64)) \
                       - cc2
-            mcord[tt-1] = np.mean(np.abs(ddVd)**q)/np.mean(np.abs(VVVd)**q)
+            if q == 0:
+                # q = 0 is not directly defined for the moment ratio, so we
+                # use its continuous q -> 0 extension: the ratio of the
+                # geometric means of the non-zero entries (zero entries are
+                # excluded to keep stationary segments from corrupting the
+                # estimate). The base-10 logarithm is used here because the
+                # subsequent line fitting is done in log10 space.
+                mcord[tt-1] = 10 ** (
+                    _log_abs_moment(np.abs(ddVd), 0) / np.log(10)
+                    - _log_abs_moment(np.abs(VVVd), 0) / np.log(10)
+                )
+            else:
+                mcord[tt-1] = np.mean(np.abs(ddVd)**q)/np.mean(np.abs(VVVd)**q)
         mx = np.mean(np.log10(x))
         SSxx = np.sum(np.log10(x)**2) - Tmax*mx**2
         my = np.mean(np.log10(mcord))
@@ -1642,7 +1823,9 @@ def _genhurst(S, q):
         ) - Tmax*mx*my
         H[k] = SSxy/SSxx
         k = k + 1
-    mH = np.mean(H)/q
+    # At q = 0 the fitted slope already equals H_0, whereas for q != 0 it
+    # equals q * H_q and has to be divided by q.
+    mH = np.mean(H) if q == 0 else np.mean(H)/q
 
     return mH
 
@@ -1702,6 +1885,13 @@ def mfhurst_dm(data, qvals=None, max_dists=range(5, 20), detrend=True,
   Explanation of the General Hurst Exponent:
     See mfhurst_b.
 
+    As in mfhurst_b, the order q = 0 is defined through the continuous
+    q -> 0 limit. The normalized log moment becomes the difference between
+    the logarithms of the geometric means of the non-zero increments and the
+    non-zero data values, and the slope of this quantity against log(d)
+    directly yields H_0. Zero entries are excluded so that stationary
+    segments (identical consecutive values) do not corrupt the estimate.
+
   Warning: I do not recommend to use this function unless you want to reproduce
   examples from Di Matteo et al.. From my experiments and a critical code
   analysis it seems that mfhurst_b should provide more robust results.
@@ -1745,7 +1935,8 @@ def mfhurst_dm(data, qvals=None, max_dists=range(5, 20), detrend=True,
     data (1d-vector of float):
       input data (should be evenly sampled)
     qvals (1d-vector of float)
-      values of q for which H_q should be calculated (default: [1])
+      values of q for which H_q should be calculated (default: [1]); q = 0
+      is supported and returns the continuous q -> 0 limit of H_q
 
   Kwargs:
     max_dists (1d-vector of int):
@@ -1793,12 +1984,20 @@ def mfhurst_dm(data, qvals=None, max_dists=range(5, 20), detrend=True,
     warnings.warn(
       "H(q) is not reliable for small time series ({} < 60)".format(len(data))
     )
+  # materialize once so a one-shot iterator can be traversed more than once
+  max_dists = list(max_dists)
   max_max_dist = np.max(max_dists)
-  hhcorr = []
-  # NOTE: I don't think it's a good idea to use a linear scale for the distance
-  # values. Our fit is in logarithmic space, so this will place more weight on
-  # the higher distance. This is not bad per se, but if you think that the
-  # first values are unreliable, it would be better to skip them alltogether.
+  # The Taylor fallback for extremely small |q| needs the normalized moments
+  # at q = 0 and at +/- _GENHURST_FD_STEP in addition to the requested orders.
+  needed_qs = set(float(q) for q in qvals)
+  if any(q != 0 and abs(q) < _GENHURST_TINY_Q for q in qvals):
+    needed_qs.update([0.0, _GENHURST_FD_STEP, -_GENHURST_FD_STEP])
+  needed_qs = sorted(needed_qs)
+  # Store the logarithms of the normalized moments directly, so that the
+  # log-log fitting can work without an exp/log round trip. The latter would
+  # lose all precision for |q| close to zero, since the q-th order log moment
+  # itself tends to zero as q -> 0.
+  log_moments = {q: [] for q in needed_qs}
   for dist in range(1, max_max_dist+1):
     # NOTE: I don't think applying a step size to the input data is reasonable.
     # I cannot find any justification for this in the papers and reduces the
@@ -1808,38 +2007,59 @@ def mfhurst_dm(data, qvals=None, max_dists=range(5, 20), detrend=True,
     if detrend:
       stepdata = detrend_data(stepdata, order=1)
     diffs = stepdata[1:] - stepdata[:-1]
-    hhcorr.append([
-      np.mean(np.abs(diffs) ** q) / np.mean(np.abs(stepdata) ** q)
-      for q in qvals
-    ])
-  hhcorr = np.array(hhcorr, dtype=np.float64)
+    for q in needed_qs:
+      if q == 0 or abs(q) < _GENHURST_TINY_Q:
+        # Continuous q -> 0 extension of the normalized moment: the
+        # difference between the logarithms of the geometric means of the
+        # non-zero increments and data values. Zero entries are excluded so
+        # that stationary segments (identical consecutive values) do not
+        # corrupt the estimate. For small but non-zero q the factor q is
+        # applied afterwards.
+        log_ratio = _log_abs_moment(np.abs(diffs), q) \
+            - _log_abs_moment(np.abs(stepdata), q)
+        log_moments[q].append(log_ratio if q == 0 else q * log_ratio)
+      else:
+        log_moments[q].append(np.log(
+          np.mean(np.abs(diffs) ** q) / np.mean(np.abs(stepdata) ** q)
+        ))
+  for q in needed_qs:
+    log_moments[q] = np.array(log_moments[q], dtype=np.float64)
   xvals = np.log(np.arange(1, max_max_dist+1))
-  yvals = np.log(hhcorr)
   # NOTE: Using several maximum distances seems to be a strange way to
   # introduce stability, since it only places emphasis on the lower distance
   # ranges and does not introduce any new information.
-  H = np.array([
-    poly_fit(xvals[:md], yvals[:md, qi], 1, fit=fit)[0]
-    for qi in range(len(qvals))
-    for md in max_dists
-  ], dtype=np.float64).reshape(len(qvals), len(max_dists))
+  H = np.zeros((len(qvals), len(max_dists)), dtype=np.float64)
+  for qi, q in enumerate(qvals):
+    qf = float(q)
+    for mi, md in enumerate(max_dists):
+      sub_moments = {q2: vals[:md] for q2, vals in log_moments.items()}
+      H[qi, mi] = _fit_hurst_at_q(xvals[:md], sub_moments, qf, fit=fit)
+  if debug_plot or debug_data:
+    polys = []
+    for qi, q in enumerate(qvals):
+      qf = float(q)
+      q_div = 1.0 if qf == 0 else qf
+      slope, intercept = poly_fit(xvals, log_moments[qf], 1, fit=fit)
+      polys.append(np.array([slope, intercept]) / q_div)
   if debug_plot:
-    polys = [
-      np.array(poly_fit(xvals, yvals[:, qi], 1)) / qvals[qi]
-      for qi in range(len(qvals))
-    ]
     plot_reg_multiple(
       [xvals] * len(qvals),
-      [yvals[:, qi] / qvals[qi] for qi in range(len(qvals))],
+      [
+        log_moments[float(q)] / (1.0 if q == 0 else float(q))
+        for q in qvals
+      ],
       polys,
       x_label="log(x)", y_label="$\\log(c_q(x)) / q$",
       data_labels=["q = %d" % q for q in qvals],
-      reg_labels=["reg. line (H = {:.3f})".format(h) for h in H[:, -1] / qvals],
+      reg_labels=[
+        "reg. line (H = {:.3f})".format(h) for h in H[:, -1]
+      ],
       fname=plot_file
     )
-  mH = np.mean(H, axis=1) / qvals
-  sH = np.std(H, axis=1) / qvals
+  mH = np.mean(H, axis=1)
+  sH = np.std(H, axis=1)
   if debug_data:
+    yvals = np.column_stack([log_moments[float(q)] for q in qvals])
     return [mH, sH, (xvals, yvals, polys)]
   else:
     return [mH, sH]
