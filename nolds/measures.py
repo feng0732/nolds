@@ -89,6 +89,78 @@ def delay_embedding(data, emb_dim, lag=1):
   return data[indices]
 
 
+def _split_segments(data):
+  """
+  Normalizes the input of a Lyapunov measure into a list of independent
+  one-dimensional segments.
+
+  A one-dimensional array is treated as a single segment, so that the classic
+  single-trajectory behavior of the measures is preserved. A two-dimensional
+  array is interpreted row-wise and a list (or other sequence) of one-
+  dimensional arrays of possibly unequal length is interpreted as a list of
+  independent segments.
+
+  Segments are independent recordings of the same dynamics. There is no
+  continuous evolution across segment boundaries, which is why all neighbor
+  searches and trajectory follow-ups have to remain inside a single segment.
+
+  Args:
+    data (array-like):
+      either a one-dimensional time series, a two-dimensional array with one
+      segment per row or a sequence of one-dimensional arrays
+
+  Returns:
+    list of 1d-arrays:
+      the individual segments as float64 arrays
+
+  Raises:
+    ValueError:
+      if the input is empty, not one- or two-dimensional or contains an
+      empty / non-one-dimensional segment
+  """
+  if isinstance(data, (list, tuple)):
+    if len(data) == 0:
+      raise ValueError(
+        "at least one data segment is required, got an empty sequence")
+    # a list/tuple of plain scalars is a single one-dimensional time series
+    # (backward-compatible behavior), while a sequence of array-like
+    # elements is interpreted as independent segments
+    first = np.asarray(data[0])
+    if first.ndim == 0:
+      arr = np.asarray(data, dtype=np.float64)
+      if arr.ndim != 1:
+        raise ValueError(
+          "data must be a one-dimensional time series or a sequence of "
+          "one-dimensional segments, got shape {} instead".format(arr.shape))
+      return [arr]
+    # sequence of (possibly unequal-length) one-dimensional segments
+    segments = []
+    for i, segment in enumerate(data):
+      seg = np.asarray(segment, dtype=np.float64)
+      if seg.ndim != 1 or len(seg) == 0:
+        raise ValueError(
+          "segment {} must be a non-empty one-dimensional array, "
+          "got shape {} instead".format(i, seg.shape))
+      segments.append(seg)
+    return segments
+  arr = np.asarray(data)
+  if arr.ndim == 1:
+    if len(arr) == 0:
+      raise ValueError(
+        "at least one data point is required, got an empty time series")
+    return [arr.astype(np.float64)]
+  if arr.ndim == 2:
+    if arr.shape[0] == 0 or arr.shape[1] == 0:
+      raise ValueError(
+        "at least one non-empty data segment is required, got input of "
+        "shape {}".format(arr.shape))
+    return [row.astype(np.float64) for row in arr]
+  raise ValueError(
+    "data must be a one-dimensional time series, a two-dimensional array "
+    "with one segment per row or a sequence of one-dimensional arrays, "
+    "but got an array with {} dimensions".format(arr.ndim))
+
+
 def lyap_r_len(**kwargs):
   """
   Helper function that calculates the minimum number of data points required
@@ -112,6 +184,199 @@ def lyap_r_len(**kwargs):
   # we need min_tsep * 2 + 1 orbit vectors to find neighbors for each
   min_len += kwargs['min_tsep'] * 2 + 1
   return min_len
+
+
+def _lyap_r_estimate_params(data, emb_dim, lag, min_tsep, min_neighbors,
+                            trajectory_len):
+  """
+  Estimates suitable values for ``lag`` and ``min_tsep`` for a single segment
+  of a Rosenstein Lyapunov exponent calculation.
+
+  Only parameters that are ``None`` are estimated, explicit values are passed
+  through unchanged. The estimation logic is identical to the one used in the
+  single-trajectory implementation of :func:`lyap_r`.
+
+  Args:
+    data (1d-array of float):
+      one independent segment of the time series
+    emb_dim (int):
+      embedding dimension for delay embedding
+    lag (int or None):
+      lag for delay embedding; estimated if None
+    min_tsep (int or None):
+      minimal temporal separation between neighbors; estimated if None
+    min_neighbors (int):
+      minimum number of potential neighbors used while estimating the lag
+    trajectory_len (int):
+      number of data points over which neighbor pairs are followed
+
+  Returns:
+    (int, int):
+      the resolved values of ``(lag, min_tsep)``
+  """
+  n = len(data)
+  max_tsep_factor = 0.25
+  if lag is None or min_tsep is None:
+    f = np.fft.rfft(data, n * 2 - 1)
+  if min_tsep is None:
+    # calculate min_tsep as mean period (= 1 / mean frequency)
+    freqs = np.fft.rfftfreq(n * 2 - 1)
+    psd = np.abs(f)**2
+    mf = np.sum(freqs[1:] * psd[1:]) / np.sum(psd[1:])
+    min_tsep = int(np.ceil(1.0 / mf))
+    if min_tsep > max_tsep_factor * n:
+      min_tsep = int(max_tsep_factor * n)
+      msg = "signal has very low mean frequency, setting min_tsep = {:d}"
+      warnings.warn(msg.format(min_tsep), RuntimeWarning)
+  if lag is None:
+    # calculate the lag as point where the autocorrelation drops to
+    # (1 - 1/e) times its maximum value
+    acorr = np.fft.irfft(f * np.conj(f))
+    acorr = np.roll(acorr, n - 1)
+    eps = acorr[n - 1] * (1 - 1.0 / np.e)
+
+    def nb_neighbors(lag_value):
+      min_len = lyap_r_len(
+        emb_dim=emb_dim, lag=lag_value, trajectory_len=trajectory_len,
+        min_tsep=min_tsep
+      )
+      return max(0, n - min_len)
+
+    for i in range(1, n):
+      lag = i
+      if acorr[n - 1 + i] < eps or acorr[n - 1 - i] < eps:
+        break
+      if nb_neighbors(i) < min_neighbors:
+        msg = "autocorrelation declined too slowly to find suitable lag" \
+          + ", setting lag to {}"
+        warnings.warn(msg.format(lag), RuntimeWarning)
+        break
+  return lag, min_tsep
+
+
+def _lyap_r_segments(segments, emb_dim, lag, min_tsep, tau, min_neighbors,
+                     trajectory_len, fit, fit_offset):
+  """
+  Rosenstein largest Lyapunov exponent for multiple independent segments.
+
+  Neighbors are only searched within the same segment and distance
+  trajectories are only followed while both points of a neighbor pair belong
+  to that segment. No artificial trajectory is therefore stitched together
+  across segment boundaries. The per-step distances of all valid neighbor
+  pairs of all segments are pooled into a single mean log-divergence curve,
+  which makes the result independent of the order of the segments.
+
+  Args:
+    segments (list of 1d-arrays):
+      independent recordings of the same dynamics
+    emb_dim (int):
+      embedding dimension for delay embedding
+    lag (int or None):
+      lag for delay embedding; estimated per segment if None
+    min_tsep (int or None):
+      minimal temporal separation between neighbors; estimated per segment
+      if None
+    tau (float):
+      step size between data points in seconds
+    min_neighbors (int):
+      minimum number of neighbors used while estimating the lag
+    trajectory_len (int):
+      number of data points over which neighbor pairs are followed
+    fit (str):
+      fitting method for the line fit ('poly' or 'RANSAC')
+    fit_offset (int):
+      number of initial steps to neglect when fitting
+
+  Returns:
+    float:
+      estimate of the largest Lyapunov exponent
+    (1d-vector, 1d-vector, list):
+      debug data ``(ks, div_traj, poly)`` with the pooled mean log-
+      divergence curve and the fitted line coefficients
+
+  Raises:
+    ValueError:
+      if none of the segments contains enough data to yield a single
+      neighbor pair whose divergence can be followed
+  """
+  # pooled log-distances at each step k across all segments and neighbor pairs
+  log_dist_sums = np.zeros(trajectory_len, dtype=float)
+  log_dist_counts = np.zeros(trajectory_len, dtype=np.int64)
+  used_segments = 0
+  for seg_idx, data in enumerate(segments):
+    seg_lag, seg_tsep = _lyap_r_estimate_params(
+      data, emb_dim, lag, min_tsep, min_neighbors, trajectory_len
+    )
+    min_len = lyap_r_len(
+      emb_dim=emb_dim, lag=seg_lag, trajectory_len=trajectory_len,
+      min_tsep=seg_tsep
+    )
+    if len(data) < min_len:
+      msg = "segment {} has only {} data points, but at least {} are " \
+          + "required for emb_dim = {}, lag = {}, min_tsep = {} and " \
+          + "trajectory_len = {}; the segment is skipped"
+      warnings.warn(
+        msg.format(
+          seg_idx, len(data), min_len, emb_dim, seg_lag, seg_tsep,
+          trajectory_len
+        ),
+        RuntimeWarning
+      )
+      continue
+    # delay embedding of this segment only
+    orbit = delay_embedding(data, emb_dim, seg_lag)
+    m = len(orbit)
+    # pairwise distances are restricted to vectors of the same segment
+    dists = np.array(
+      [rowwise_euclidean(orbit, orbit[i]) for i in range(m)])
+    # mask vectors that are too close in time as possible neighbors
+    for i in range(m):
+      dists[i, max(0, i - seg_tsep):i + seg_tsep + 1] = float("inf")
+    # only the first ntraj vectors can be followed for trajectory_len steps
+    ntraj = m - trajectory_len + 1
+    if ntraj <= 0:
+      # covered by the min_len check above, kept as a defensive guard
+      continue
+    nb_idx = np.argmin(dists[:ntraj, :ntraj], axis=1)
+    # the segment is usable as soon as at least one neighbor pair exists;
+    # pairs with a distance of zero are kept here and filtered out below,
+    # mirroring the single-trajectory behavior (which yields -inf for
+    # completely constant signals)
+    if not np.any(np.isfinite(dists[:ntraj, :ntraj])):
+      msg = "segment {} does not contain a single valid neighbor pair " \
+          + "with min_tsep = {}; the segment is skipped"
+      warnings.warn(msg.format(seg_idx, seg_tsep), RuntimeWarning)
+      continue
+    used_segments += 1
+    # follow each neighbor pair while both points stay inside the segment
+    for k in range(trajectory_len):
+      indices = (np.arange(ntraj) + k, nb_idx + k)
+      div_traj_k = dists[indices]
+      nonzero = div_traj_k[div_traj_k != 0]
+      if len(nonzero) > 0:
+        log_dist_sums[k] += np.sum(np.log(nonzero))
+        log_dist_counts[k] += len(nonzero)
+  if used_segments == 0:
+    msg = "cannot estimate the largest Lyapunov exponent: none of the {} " \
+        + "input segment(s) contains enough data to form a single valid " \
+        + "neighbor pair for emb_dim = {}, trajectory_len = {} and the " \
+        + "given (or estimated) min_tsep and lag. Provide longer segments " \
+        + "or reduce the embedding parameters."
+    raise ValueError(msg.format(len(segments), emb_dim, trajectory_len))
+  # build the pooled mean log-divergence curve; steps without any valid
+  # distance are excluded (mirrors the single-trajectory behavior)
+  ks = np.arange(trajectory_len)
+  valid = log_dist_counts > 0
+  ks = ks[valid]
+  div_traj = log_dist_sums[valid] / log_dist_counts[valid]
+  if len(ks) < 1:
+    # every distance was zero (e.g. a completely constant signal) => the
+    # logarithm of the divergence curve is -inf and no line can be fitted
+    poly = [-np.inf, 0]
+  else:
+    poly = poly_fit(ks[fit_offset:], div_traj[fit_offset:], 1, fit=fit)
+  le = poly[0] / tau
+  return le, (ks, div_traj, poly)
 
 
 def lyap_r(data, emb_dim=10, lag=None, min_tsep=None, tau=1, min_neighbors=20,
@@ -191,8 +456,18 @@ def lyap_r(data, emb_dim=10, lag=None, min_tsep=None, tau=1, min_neighbors=20,
        url: https://www.pks.mpg.de/tisean/Tisean_3.0.0/docs/docs_c/lyap_r.html
 
   Args:
-    data (iterable of float):
-      (one-dimensional) time series
+    data (iterable of float or sequence of 1d-arrays):
+      (one-dimensional) time series or a sequence of independent segments.
+      A two-dimensional array is interpreted as one segment per row and a
+      list/tuple of one-dimensional arrays (which may have unequal length) is
+      interpreted as a list of independent segments. Segments are treated as
+      independent recordings of the same dynamics without continuous
+      evolution across their boundaries: neighbor pairs are only formed
+      within a segment and distance trajectories are never followed across a
+      segment boundary. The divergence information of all segments is pooled
+      into a single mean log-divergence curve, so the estimate is independent
+      of the order of the segments. A single one-dimensional segment is
+      handled exactly as before.
   Kwargs:
     emb_dim (int):
       embedding dimension for delay embedding
@@ -236,7 +511,29 @@ def lyap_r(data, emb_dim=10, lag=None, min_tsep=None, tau=1, min_neighbors=20,
       ``div_traj`` are the y-values and ``poly`` are the line coefficients
       (``[slope, intercept]``).
 
+  Raises:
+    ValueError:
+      if the input (or, for multi-segment input, every segment) is too short
+      to contain a single valid neighbor pair whose divergence can be
+      followed, so that no Lyapunov exponent can be estimated
+
   """
+  segments = _split_segments(data)
+  if len(segments) > 1:
+    le, debug = _lyap_r_segments(
+      segments, emb_dim, lag, min_tsep, tau, min_neighbors,
+      trajectory_len, fit, fit_offset
+    )
+    if debug_plot:
+      ks, div_traj, poly = debug
+      plot_reg(
+        ks[fit_offset:], div_traj[fit_offset:],
+        poly, "k", "log(d(k))", fname=plot_file)
+    if debug_data:
+      return (le, debug)
+    return le
+  # single one-dimensional segment: retain the original behavior unchanged
+  data = segments[0]
   # convert data to float to avoid overflow errors in rowwise_euclidean
   data = np.asarray(data, dtype=np.float64)
   n = len(data)
@@ -397,6 +694,168 @@ def lyap_e_len(**kwargs):
   return min_len
 
 
+def _lyap_e_segments(segments, emb_dim, matrix_dim, min_nb, min_tsep, tau):
+  """
+  Eckmann et al. Lyapunov spectrum for multiple independent segments.
+
+  The local neighborhood fits and the QR decomposition chain are computed
+  separately for every segment and a fresh QR decomposition is started at
+  each segment boundary, so that no dynamical transition is inferred across
+  segments. The logarithms of the diagonal elements of the individual
+  ``R_i`` matrices are pooled over all segments before normalization, which
+  makes the resulting spectrum independent of the order of the segments.
+
+  Args:
+    segments (list of 1d-arrays):
+      independent recordings of the same dynamics
+    emb_dim (int):
+      embedding dimension
+    matrix_dim (int):
+      matrix dimension (emb_dim - 1 must be divisible by matrix_dim - 1)
+    min_nb (int):
+      minimal number of neighbors
+    min_tsep (int):
+      minimal temporal separation between two neighbors
+    tau (float):
+      step size of the data in seconds
+
+  Returns:
+    float array:
+      array of matrix_dim Lyapunov exponents
+
+  Raises:
+    ValueError:
+      if none of the segments is long enough to estimate a single local
+      Jacobian (``T_i`` matrix)
+  """
+  m_step = (emb_dim - 1) // (matrix_dim - 1)
+  min_len = lyap_e_len(
+    emb_dim=emb_dim, matrix_dim=matrix_dim, min_nb=min_nb,
+    min_tsep=min_tsep
+  )
+  lexp = np.zeros(matrix_dim, dtype=np.float64)
+  lexp_counts = np.zeros(lexp.shape)
+  debug_values = []
+  used_segments = 0
+  for seg_idx, data in enumerate(segments):
+    n = len(data)
+    if n < min_len:
+      msg = "{} data points are not enough! For emb_dim = {}, matrix_dim " \
+          + "= {}, min_tsep = {} and min_nb = {} you need at least {} data " \
+          + "points in segment {}; the segment is skipped"
+      warnings.warn(
+        msg.format(
+          n, emb_dim, matrix_dim, min_tsep, min_nb, min_len, seg_idx
+        ),
+        RuntimeWarning
+      )
+      continue
+    # note: we need to be able to step m_step points further for the beta
+    #       vector => maximum start index is n - emb_dim - m_step
+    orbit = delay_embedding(data[:-m_step], emb_dim, lag=1)
+    if len(orbit) < min_nb:
+      # covered by the min_len check above, kept as a defensive guard
+      continue
+    # the QR decomposition chain restarts at every segment boundary,
+    # because no dynamical relation exists between different segments
+    old_Q = np.identity(matrix_dim)
+    seg_lexp = np.zeros(matrix_dim, dtype=np.float64)
+    seg_counts = np.zeros(matrix_dim)
+    try:
+      for i in range(len(orbit)):
+        # find neighbors for each vector using the chebyshev distance
+        diffs = rowwise_chebyshev(orbit, orbit[i])
+        # ensure that we do not count the difference of the vector to itself
+        diffs[i] = float('inf')
+        # mask all neighbors that are too close in time to the vector itself
+        mask_from = max(0, i - min_tsep)
+        mask_to = min(len(diffs), i + min_tsep + 1)
+        diffs[mask_from:mask_to] = np.inf
+        indices = np.argsort(diffs)
+        idx = indices[min_nb - 1]  # index of the min_nb-nearest neighbor
+        r = diffs[idx]  # corresponding distance
+        if np.isinf(r):
+          msg = "Not enough data points. Orbit vector {} in segment {} has " \
+              + "less than min_nb = {} valid neighbors that are at least " \
+              + "min_tsep = {} time steps away; the segment is skipped."
+          raise ValueError(
+            msg.format(i, seg_idx, min_nb, min_tsep)
+          )
+        # there may be more than min_nb vectors at distance r (if multiple
+        # vectors have a distance of exactly r)
+        # => update index accordingly
+        indices = np.where(diffs <= r)[0]
+
+        # build matrix X for linear least squares
+        mat_X = np.array(
+          [data[j:j + emb_dim:m_step] for j in indices])
+        mat_X -= data[i:i + emb_dim:m_step]
+
+        # build vector beta for linear least squares
+        if max(np.max(indices), i) + matrix_dim * m_step >= len(data):
+          msg = "Not enough data points. Cannot follow orbit vector {} in " \
+              + "segment {} for {} (matrix_dim * m) time steps; the " \
+              + "segment is skipped."
+          raise ValueError(
+            msg.format(i, seg_idx, matrix_dim * m_step)
+          )
+        vec_beta = data[indices + matrix_dim * m_step] \
+          - data[i + matrix_dim * m_step]
+
+        # perform linear least squares
+        a, _, _, _ = np.linalg.lstsq(mat_X, vec_beta, rcond=-1)
+        # build matrix T
+        mat_T = np.zeros((matrix_dim, matrix_dim))
+        mat_T[:-1, 1:] = np.identity(matrix_dim - 1)
+        mat_T[-1] = a
+
+        # QR-decomposition of T * old_Q
+        mat_Q, mat_R = np.linalg.qr(np.dot(mat_T, old_Q))
+        # force diagonal of R to be positive
+        sign_diag = np.sign(np.diag(mat_R))
+        sign_diag[np.where(sign_diag == 0)] = 1
+        sign_diag = np.diag(sign_diag)
+        mat_Q = np.dot(mat_Q, sign_diag)
+        mat_R = np.dot(sign_diag, mat_R)
+
+        old_Q = mat_Q
+        # successively build sum for Lyapunov exponents
+        diag_R = np.diag(mat_R)
+        # filter zeros in mat_R (would lead to -infs)
+        idx_pos = np.where(diag_R > 0)
+        lexp_i = np.zeros(diag_R.shape, dtype=np.float64)
+        lexp_i[idx_pos] = np.log(diag_R[idx_pos])
+        lexp_i[np.where(diag_R == 0)] = np.inf
+        debug_values.append(lexp_i / tau / m_step)
+        seg_lexp[idx_pos] += lexp_i[idx_pos]
+        seg_counts[idx_pos] += 1
+    except ValueError as e:
+      # a segment turned out to be too short mid-calculation => skip it,
+      # but keep the contributions of the other segments
+      warnings.warn(str(e), RuntimeWarning)
+      continue
+    # pool the segment's contributions with those of the other segments
+    lexp += seg_lexp
+    lexp_counts += seg_counts
+    used_segments += 1
+  if used_segments == 0:
+    msg = "cannot estimate the Lyapunov spectrum: none of the {} input " \
+        + "segment(s) is long enough to estimate a single local Jacobian " \
+        + "for emb_dim = {}, matrix_dim = {}, min_nb = {} and min_tsep = " \
+        + "{}. Provide longer segments or reduce the embedding parameters."
+    raise ValueError(
+      msg.format(len(segments), emb_dim, matrix_dim, min_nb, min_tsep)
+    )
+  # normalize exponents over the number of individual mat_Rs
+  idx = np.where(lexp_counts > 0)
+  lexp[idx] /= lexp_counts[idx]
+  lexp[np.where(lexp_counts == 0)] = np.inf
+  # normalize with respect to tau and m_step
+  lexp /= tau
+  lexp /= m_step
+  return lexp, np.array(debug_values)
+
+
 def lyap_e(data, emb_dim=10, matrix_dim=4, min_nb=None, min_tsep=0, tau=1,
            debug_plot=False, debug_data=False, plot_file=None):
   """
@@ -468,8 +927,19 @@ def lyap_e(data, emb_dim=10, matrix_dim=4, min_nb=None, min_tsep=0, tau=1,
        url: http://www.mpipks-dresden.mpg.de/~tisean/Tisean_3.0.1/index.html
 
   Args:
-    data (array-like of float):
-      (scalar) data points
+    data (array-like of float or sequence of 1d-arrays):
+      (scalar) data points or a sequence of independent segments. A
+      two-dimensional array is interpreted as one segment per row and a
+      list/tuple of one-dimensional arrays (which may have unequal length) is
+      interpreted as a list of independent segments. Segments are treated as
+      independent recordings of the same dynamics without continuous
+      evolution across their boundaries: the neighborhood fits and QR
+      decompositions are computed per segment and a fresh QR decomposition is
+      started at every segment boundary, so that no transition is inferred
+      across segments. The individual estimates are pooled over all
+      segments, so the resulting spectrum is independent of the order of the
+      segments. A single one-dimensional segment is handled exactly as
+      before.
 
   Kwargs:
     emb_dim (int):
@@ -501,16 +971,35 @@ def lyap_e(data, emb_dim=10, matrix_dim=4, min_nb=None, min_tsep=0, tau=1,
       only present if debug_data is True: all estimates for the matrix_dim
       Lyapunov exponents from the x iterations of R_i. The shape of this debug
       data is (x, matrix_dim).
+
+  Raises:
+    ValueError:
+      if the input (or, for multi-segment input, every segment) is too short
+      to estimate a single local Jacobian, so that no Lyapunov exponents can
+      be estimated
   """
-  # convert to float to avoid errors when using 'inf' as distance
-  data = np.asarray(data, dtype=np.float64)
-  n = len(data)
   if (emb_dim - 1) % (matrix_dim - 1) != 0:
     raise ValueError("emb_dim - 1 must be divisible by matrix_dim - 1!")
-  m = (emb_dim - 1) // (matrix_dim - 1)
   if min_nb is None:
     # minimal number of neighbors as suggested by Eckmann et al.
     min_nb = min(2 * matrix_dim, matrix_dim + 4)
+  segments = _split_segments(data)
+  if len(segments) > 1:
+    lexp, debug_values = _lyap_e_segments(
+      segments, emb_dim, matrix_dim, min_nb, min_tsep, tau
+    )
+    if debug_plot:
+      plot_histogram_matrix(
+        np.array(debug_values), "layp_e", fname=plot_file)
+    if debug_data:
+      return (lexp, np.array(debug_values))
+    return lexp
+  # single one-dimensional segment: retain the original behavior unchanged
+  data = segments[0]
+  # convert to float to avoid errors when using 'inf' as distance
+  data = np.asarray(data, dtype=np.float64)
+  n = len(data)
+  m = (emb_dim - 1) // (matrix_dim - 1)
 
   min_len = lyap_e_len(
     emb_dim=emb_dim, matrix_dim=matrix_dim, min_nb=min_nb, min_tsep=min_tsep

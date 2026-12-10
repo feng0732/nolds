@@ -671,6 +671,248 @@ class RegressionTests(unittest.TestCase):
     self.assertAlmostEqual(expected[0], h[0], places=14)
 
 
+class TestNoldsLyapSegments(unittest.TestCase):
+  """
+  Tests for lyap_r and lyap_e with multiple independent segments
+
+  Segments are independent recordings of the same dynamics, so there is no
+  continuous evolution across segment boundaries. The estimate must therefore
+  (a) only use neighbor pairs whose trajectories stay inside one segment,
+  (b) be invariant under permutation of the segments and
+  (c) fail clearly when no segment contains enough data for a single estimate.
+  """
+
+  def setUp(self):
+    rng = np.random.default_rng(42)
+
+    def logistic(n, r=4.0):
+      x = 0.1 + rng.random() * 0.01
+      seg = []
+      for _ in range(n + 50):
+        x = r * x * (1 - x)
+        seg.append(x)
+      return np.array(seg[50:], dtype=np.float64)
+
+    def lorenz(n):
+      state = np.array([1.0 + rng.random(), 1.0, 1.0])
+      seg = []
+      for _ in range(n + 200):
+        x, y, z = state
+        state = state + 0.01 * np.array([
+          10 * (y - x), 28 * x - y - x * z, x * y - 8 / 3.0 * z])
+        seg.append(state[0])
+      return np.array(seg[200:], dtype=np.float64)
+
+    self.logistic_segments = [logistic(400) for _ in range(5)]
+    self.lorenz_segments = [lorenz(600) for _ in range(4)]
+    self.lyap_r_kwargs = dict(
+      emb_dim=6, lag=2, min_tsep=10, trajectory_len=20, fit="poly")
+    self.lyap_e_kwargs = dict(
+      emb_dim=6, matrix_dim=2, min_tsep=10, min_nb=8)
+
+  def test_lyap_r_segment_permutation_invariant(self):
+    """The exponent and mean log-divergence curve must not depend on segment order."""
+    segments = self.logistic_segments
+    le, (ks, div_traj, _) = nolds.lyap_r(
+      segments, debug_data=True, **self.lyap_r_kwargs)
+    permutation = [3, 0, 4, 2, 1]
+    le_p, (ks_p, div_traj_p, _) = nolds.lyap_r(
+      [segments[i] for i in permutation], debug_data=True,
+      **self.lyap_r_kwargs)
+    self.assertLess(abs(le - le_p), 1e-8)
+    self.assertTrue(np.array_equal(ks, ks_p))
+    self.assertLess(np.max(np.abs(div_traj - div_traj_p)), 1e-8)
+
+  def test_lyap_r_many_permutations(self):
+    """Random reorderings must all yield (up to float noise) the same exponent."""
+    rng = np.random.default_rng(123)
+    segments = self.logistic_segments
+    base = nolds.lyap_r(segments, **self.lyap_r_kwargs)
+    for _ in range(8):
+      order = rng.permutation(len(segments))
+      cur = nolds.lyap_r(
+        [segments[i] for i in order], **self.lyap_r_kwargs)
+      self.assertLess(abs(base - cur), 1e-8)
+
+  def test_lyap_e_segment_permutation_invariant(self):
+    """The full Lyapunov spectrum must not depend on segment order."""
+    segments = self.lorenz_segments
+    base = nolds.lyap_e(segments, **self.lyap_e_kwargs)
+    for order in ([3, 0, 2, 1], [1, 3, 0, 2], [2, 1, 3, 0]):
+      cur = nolds.lyap_e(
+        [segments[i] for i in order], **self.lyap_e_kwargs)
+      self.assertLess(np.max(np.abs(base - cur)), 1e-8)
+
+  def test_lyap_r_2d_array_input(self):
+    """A two-dimensional array is interpreted row-wise like a segment list."""
+    segments = self.logistic_segments
+    matrix = np.array(segments)
+    self.assertEqual(matrix.ndim, 2)
+    le_list = nolds.lyap_r(segments, **self.lyap_r_kwargs)
+    le_matrix = nolds.lyap_r(matrix, **self.lyap_r_kwargs)
+    self.assertEqual(le_list, le_matrix)
+    e_list = nolds.lyap_e(segments, **self.lyap_e_kwargs)
+    e_matrix = nolds.lyap_e(matrix, **self.lyap_e_kwargs)
+    self.assertTrue(np.array_equal(e_list, e_matrix))
+
+  def test_lyap_r_unequal_segment_lengths(self):
+    """Segments of unequal length are supported and remain permutation invariant."""
+    segments = self.logistic_segments
+    unequal = [segments[0], segments[1][:250], segments[2][:320]]
+    le = nolds.lyap_r(unequal, **self.lyap_r_kwargs)
+    le_p = nolds.lyap_r(
+      [unequal[2], unequal[0], unequal[1]], **self.lyap_r_kwargs)
+    self.assertLess(abs(le - le_p), 1e-8)
+    e = nolds.lyap_e(unequal, **self.lyap_e_kwargs)
+    e_p = nolds.lyap_e(
+      [unequal[2], unequal[0], unequal[1]], **self.lyap_e_kwargs)
+    self.assertLess(np.max(np.abs(e - e_p)), 1e-8)
+
+  def test_single_segment_retains_original_meaning(self):
+    """Wrapping one segment in a list must give exactly the old result."""
+    segment = self.logistic_segments[0]
+    le_plain = nolds.lyap_r(segment, **self.lyap_r_kwargs)
+    le_wrapped = nolds.lyap_r([segment], **self.lyap_r_kwargs)
+    self.assertEqual(le_plain, le_wrapped)
+    e_plain = nolds.lyap_e(segment, **self.lyap_e_kwargs)
+    e_wrapped = nolds.lyap_e([segment], **self.lyap_e_kwargs)
+    self.assertTrue(np.array_equal(e_plain, e_wrapped))
+
+  def test_scalar_list_is_single_time_series(self):
+    """A plain list of scalars keeps its old interpretation as one series."""
+    rng = np.random.default_rng(0)
+    data = rng.random(300)
+    le_list = nolds.lyap_r(
+      list(data), emb_dim=6, lag=2, min_tsep=10,
+      trajectory_len=20, fit="poly")
+    le_array = nolds.lyap_r(
+      data, emb_dim=6, lag=2, min_tsep=10,
+      trajectory_len=20, fit="poly")
+    self.assertEqual(le_list, le_array)
+    e_list = nolds.lyap_e(
+      list(data), emb_dim=6, matrix_dim=2, min_tsep=1, min_nb=8)
+    e_array = nolds.lyap_e(
+      data, emb_dim=6, matrix_dim=2, min_tsep=1, min_nb=8)
+    self.assertTrue(np.array_equal(e_list, e_array))
+
+  def test_no_trajectory_across_segment_boundaries(self):
+    """Segmented estimation must differ from naively concatenating the segments."""
+    rng = np.random.default_rng(3)
+    # two ramps with a discontinuous boundary: following a neighbor pair
+    # across the boundary would invent an evolution that does not exist
+    s1 = np.linspace(0.0, 1.0, 120)
+    s2 = np.linspace(0.0, 1.0, 120) + rng.normal(0, 1e-9, 120)
+    kwargs = dict(
+      emb_dim=5, lag=1, min_tsep=5, trajectory_len=10, fit="poly")
+    with np.errstate(all="ignore"):
+      le_segmented = nolds.lyap_r([s1, s2], **kwargs)
+      le_concatenated = nolds.lyap_r(np.concatenate([s1, s2]), **kwargs)
+    self.assertFalse(
+      np.isclose(le_segmented, le_concatenated, equal_nan=True))
+
+  def test_lyap_r_divergence_stays_inside_segments(self):
+    """The pooled divergence curve must match an independent per-segment reference."""
+    segments = self.lorenz_segments
+    emb_dim, lag, min_tsep, trajectory_len = 5, 3, 10, 20
+    le, (ks, div_traj, _) = nolds.lyap_r(
+      segments, emb_dim=emb_dim, lag=lag, min_tsep=min_tsep,
+      trajectory_len=trajectory_len, fit="poly", debug_data=True)
+    # straightforward, independent Rosenstein implementation
+    sums = np.zeros(trajectory_len)
+    counts = np.zeros(trajectory_len, dtype=np.int64)
+    for seg in segments:
+      orbit = nolds.delay_embedding(seg, emb_dim, lag)
+      ntraj = len(orbit) - trajectory_len + 1
+      for i in range(ntraj):
+        best, best_d = -1, np.inf
+        for j in range(ntraj):
+          if abs(i - j) <= min_tsep:
+            continue
+          d = np.sqrt(np.sum((orbit[i] - orbit[j]) ** 2))
+          if d < best_d:
+            best_d, best = d, j
+        for k in range(trajectory_len):
+          d = np.sqrt(np.sum(
+            (orbit[i + k] - orbit[best + k]) ** 2))
+          if d > 0:
+            sums[k] += np.log(d)
+            counts[k] += 1
+    ref_ks = np.arange(trajectory_len)[counts > 0]
+    ref_curve = sums[counts > 0] / counts[counts > 0]
+    ref_le = np.polyfit(ref_ks, ref_curve, 1)[0]
+    self.assertTrue(np.array_equal(ks, ref_ks))
+    self.assertLess(np.max(np.abs(div_traj - ref_curve)), 1e-12)
+    self.assertLess(abs(le - ref_le), 1e-12)
+
+  def test_lyap_e_pooling_matches_single_segment_runs(self):
+    """Pooled per-segment Eckmann estimates equal the mean of the R_i estimates."""
+    segments = self.lorenz_segments
+    kwargs = dict(
+      emb_dim=5, matrix_dim=5, min_nb=8, min_tsep=10, tau=0.01)
+    pooled = nolds.lyap_e(segments, **kwargs)
+    debug_values = []
+    for seg in segments:
+      _, values = nolds.lyap_e(seg, debug_data=True, **kwargs)
+      debug_values.append(values)
+    reference = np.mean(np.concatenate(debug_values, axis=0), axis=0)
+    self.assertLess(np.max(np.abs(pooled - reference)), 1e-10)
+
+  def test_too_short_segments_are_not_estimable(self):
+    """If every segment is too short, a clear ValueError must be raised."""
+    rng = np.random.default_rng(1)
+    short = [rng.random(5) for _ in range(3)]
+    with self.assertRaises(ValueError):
+      with warnings.catch_warnings():
+        warnings.simplefilter("ignore", RuntimeWarning)
+        nolds.lyap_r(short, **self.lyap_r_kwargs)
+    with self.assertRaises(ValueError):
+      with warnings.catch_warnings():
+        warnings.simplefilter("ignore", RuntimeWarning)
+        nolds.lyap_e(short, **self.lyap_e_kwargs)
+
+  def test_short_segments_are_skipped_but_long_ones_remain_usable(self):
+    """One unusable segment must not destroy the estimates of the others."""
+    rng = np.random.default_rng(2)
+    good = self.logistic_segments[:2]
+    mixed = [rng.random(8)] + good
+    with warnings.catch_warnings():
+      warnings.simplefilter("ignore", RuntimeWarning)
+      le = nolds.lyap_r(mixed, **self.lyap_r_kwargs)
+      le_good = nolds.lyap_r(good, **self.lyap_r_kwargs)
+    self.assertTrue(np.isfinite(le))
+    self.assertEqual(le, le_good)
+    with warnings.catch_warnings():
+      warnings.simplefilter("ignore", RuntimeWarning)
+      exponents = nolds.lyap_e(mixed, **self.lyap_e_kwargs)
+      exponents_good = nolds.lyap_e(good, **self.lyap_e_kwargs)
+    self.assertTrue(np.all(np.isfinite(exponents)))
+    self.assertTrue(np.array_equal(exponents, exponents_good))
+
+  def test_constant_segments_match_single_path(self):
+    """Completely constant segments must yield -inf, like a single constant series."""
+    kwargs = dict(
+      emb_dim=3, lag=1, min_tsep=2, trajectory_len=5, fit="poly")
+    with np.errstate(all="ignore"):
+      with warnings.catch_warnings():
+        warnings.simplefilter("ignore", RuntimeWarning)
+        le_segments = nolds.lyap_r(
+          [np.ones(100), np.ones(100) * 2.0], **kwargs)
+        le_single = nolds.lyap_r(np.ones(100), **kwargs)
+    self.assertEqual(le_segments, le_single)
+    self.assertEqual(le_segments, -np.inf)
+
+  def test_invalid_segment_inputs(self):
+    """Malformed inputs must be rejected with a ValueError."""
+    with self.assertRaises(ValueError):
+      nolds.lyap_r([], **self.lyap_r_kwargs)
+    with self.assertRaises(ValueError):
+      nolds.lyap_r(np.zeros((2, 2, 2)), **self.lyap_r_kwargs)
+    with self.assertRaises(ValueError):
+      nolds.lyap_r([np.zeros(10), np.zeros(0)], **self.lyap_r_kwargs)
+    with self.assertRaises(ValueError):
+      nolds.lyap_e([], **self.lyap_e_kwargs)
+
+
 class PreviousDefectTests(unittest.TestCase):
   """Tests that ensure that a previous bug doesn't come back at some point."""
 

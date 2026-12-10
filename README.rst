@@ -25,6 +25,7 @@ Currently the following measures are implemented:
 **Lyapunov exponent** (``lyap_r``, ``lyap_e``)
     Positive Lyapunov exponents indicate chaos and unpredictability.
     Nolds provides the algorithm of Rosenstein et al. (``lyap_r``) to estimate the largest Lyapunov exponent and the algorithm of Eckmann et al. (``lyap_e``) to estimate the whole spectrum of Lyapunov exponents.
+    Both functions also accept multiple independently recorded segments (a two-dimensional array with one segment per row or a list of one-dimensional arrays). In that case neighbors are only searched within a segment and trajectories are never followed across segment boundaries, so no artificial trajectory is created by concatenating independent recordings. The resulting estimate (including the mean log-divergence curve returned by ``lyap_r`` with ``debug_data=True``) is independent of the order of the segments; if none of the segments is long enough to form a single valid neighbor pair, a clear ``ValueError`` is raised.
 **Hurst exponent** (``hurst_rs``)
 	The Hurst exponent is a measure of the "long-term memory" of a time series.
 	It can be used to determine whether the time series is more, less, or equally likely to increase if it has increased in previous steps.

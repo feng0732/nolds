@@ -7,6 +7,7 @@ and this project adheres to [Semantic Versioning](http://semver.org/).
 ## [Unreleased]
 
 ### Added
+* `lyap_r` and `lyap_e` now accept multiple independent segments as input (a two-dimensional array with one segment per row or a sequence of one-dimensional arrays). Neighbor searches and trajectory follow-ups are restricted to individual segments, so no artificial trajectory is stitched together across segment boundaries and the estimate (including the mean log-divergence curve of `lyap_r`) is invariant under permutation of the segments. A clear `ValueError` is raised when no segment contains enough data for a single estimate. Single one-dimensional inputs are handled exactly as before.
 ### Changed
 ### Fixed
 
