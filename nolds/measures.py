@@ -2149,14 +2149,20 @@ def dfa(data, nvals=None, overlap=True, order=1, fit_trend="poly",
       the estimate alpha for the Hurst parameter (alpha < 1: stationary
       process similar to fractional Gaussian noise with H = alpha,
       alpha > 1: non-stationary process similar to fractional Brownian
-      motion with H = alpha - 1)
+      motion with H = alpha - 1). If the data does not exhibit a measurable
+      fluctuation (e.g. a constant signal) such that the exponent cannot be
+      estimated, ``np.nan`` is returned and a warning is issued. In that case
+      the returned debug data (see below) is empty.
     (1d-vector, 1d-vector, list):
       only present if debug_data is True: debug data of the form
       ``(nvals, fluctuations, poly)`` where ``nvals`` are the values used for
       log(n), ``fluctuations`` are the corresponding log(std(X,n)) and ``poly``
-      are the line coefficients (``[slope, intercept]``)
+      are the line coefficients (``[slope, intercept]``). Only window sizes
+      with a measurable, finite fluctuation are included, so a signal without
+      fluctuations yields empty ``nvals`` and ``fluctuations`` and
+      ``poly = [nan, nan]``.
   """
-  data = np.asarray(data)
+  data = np.asarray(data, dtype=float)
   total_N = len(data)
   if nvals is None:
     if total_N > 70:
@@ -2176,7 +2182,29 @@ def dfa(data, nvals=None, overlap=True, order=1, fit_trend="poly",
     raise ValueError("nvals cannot be larger than the input size")
   # create the signal profile
   # (cumulative sum of deviations from the mean => "walk")
-  walk = np.cumsum(data - np.mean(data))
+  # NOTE: we first subtract a reference value. Mathematically this cancels
+  # out, since the mean of the deviations is subtracted again below. However,
+  # choosing the median as reference keeps the deviations small (avoiding
+  # catastrophic cancellation for data with a large offset) and makes the
+  # prior subtraction exact for constant signals. Without this step, rounding
+  # errors in np.mean(data) would leave a tiny constant residual, which the
+  # cumulative sum turns into a spurious ramp that is then misinterpreted
+  # as a fluctuation (see issue #666).
+  reference = np.median(data)
+  deviations = data - reference
+  # Rescale the deviations by an exact power of two so that intermediate
+  # results (the profile and its square) can neither overflow nor underflow.
+  # Power-of-two scaling is lossless in binary floating point and DFA is
+  # invariant under a rescaling of the input, so this cannot influence the
+  # estimated exponent. It merely makes sure that small but resovable
+  # fluctuations survive the squaring step.
+  scale = np.max(np.abs(deviations)) if total_N > 0 else 0.0
+  shift = 0
+  if scale > 0 and np.isfinite(scale):
+    _, exponent = np.frexp(scale)
+    shift = int(exponent)
+    deviations = np.ldexp(deviations, -shift)
+  walk = np.cumsum(deviations - np.mean(deviations))
   fluctuations = []
   for n in nvals:
     assert n >= 2
@@ -2201,22 +2229,38 @@ def dfa(data, nvals=None, overlap=True, order=1, fit_trend="poly",
     # to np.sqrt(np.sum((d - trend) ** 2) / total_N) if we have non-overlapping
     # windows and the last window matches the end of the data perfectly.
     f_n = np.sqrt(np.sum(flucs) / len(flucs))
-    fluctuations.append(f_n)
-  fluctuations = np.array(fluctuations)
-  # filter zeros from fluctuations
-  nonzero = np.where(fluctuations != 0)
-  nvals = np.array(nvals)[nonzero]
-  fluctuations = fluctuations[nonzero]
-  if len(fluctuations) == 0:
-    # all fluctuations are zero => we cannot fit a line
+    # undo the power-of-two rescaling of the profile so that the fluctuation
+    # is reported in the same units as the input data
+    fluctuations.append(np.ldexp(f_n, shift))
+  fluctuations = np.array(fluctuations, dtype=float)
+  # Only keep scales for which a fluctuation can actually be measured. Zero
+  # fluctuations (e.g. a constant signal) as well as non-finite values cannot
+  # be used in a logarithmic fit. Note that we deliberately test against
+  # exactly zero (and not against some epsilon), so that arbitrarily small but
+  # still resolvable fluctuations are retained.
+  valid = np.isfinite(fluctuations) & (fluctuations > 0)
+  nvals = np.asarray(nvals, dtype=float)[valid]
+  fluctuations = np.log(fluctuations[valid])
+  if len(fluctuations) < 2:
+    # fewer than two scales with a measurable fluctuation => the power law
+    # cannot be estimated. Return NaN to make this explicit instead of
+    # reporting a meaningless slope.
     poly = [np.nan, np.nan]
+    warnings.warn(
+      "DFA is not defined for this signal: fewer than two window sizes have "
+      + "a measurable fluctuation (is the input constant?)",
+      RuntimeWarning)
   else:
-    poly = poly_fit(np.log(nvals), np.log(fluctuations), 1,
-                    fit=fit_exp)
+    poly = poly_fit(np.log(nvals), fluctuations, 1, fit=fit_exp)
   if debug_plot:
-    plot_reg(np.log(nvals), np.log(fluctuations), poly, "log(n)", "std(X,n)",
-             fname=plot_file)
+    if len(fluctuations) < 2:
+      warnings.warn(
+        "Cannot display debug plot, no fluctuation could be measured",
+        RuntimeWarning)
+    else:
+      plot_reg(np.log(nvals), fluctuations, poly, "log(n)", "std(X,n)",
+               fname=plot_file)
   if debug_data:
-    return (poly[0], (np.log(nvals), np.log(fluctuations), poly))
+    return (poly[0], (np.log(nvals), fluctuations, poly))
   else:
     return poly[0]

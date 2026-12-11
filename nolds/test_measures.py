@@ -418,6 +418,85 @@ class TestNoldsDFA(unittest.TestCase):
     h = nolds.dfa(x, fit_exp="poly")
     self.assertAlmostEqual(0.5, h, delta=0.1)
 
+  def test_dfa_constant_signal(self):
+    """Test hypothesis: A constant signal has no fluctuation and therefore no defined exponent.
+
+    Previously, rounding errors in the mean could leave a tiny residual for
+    constants that are not exactly representable. The cumulative sum turned
+    this residual into a spurious ramp, which was then reported as a valid
+    exponent that depended on the value of the constant. Now every constant
+    must yield NaN, independently of its magnitude and whether it is exactly
+    representable or not.
+    """
+    for constant in [0.0, 0.1, 0.3, 1.0, 1e-9, 1e3, 3.7e5, 1e9]:
+      for total_N in [1000, 10000]:
+        data = np.full(total_N, constant)
+        with warnings.catch_warnings():
+          warnings.simplefilter("ignore")
+          h = nolds.dfa(data)
+          h_debug, (nvals_dbg, fluct_dbg, _) = nolds.dfa(data, debug_data=True)
+        self.assertTrue(np.isnan(h),
+                        "constant {} of length {} gave h = {}".format(
+                          constant, total_N, h))
+        self.assertTrue(np.isnan(h_debug))
+        self.assertEqual(0, len(nvals_dbg))
+        self.assertEqual(0, len(fluct_dbg))
+
+  def test_dfa_no_pseudo_fluctuation(self):
+    """Test hypothesis: Shifting or rescaling a signal does not create fluctuations in DFA.
+
+    Shifting (adding a constant) and rescaling (multiplying by a constant)
+    must not change the estimated exponent, because DFA only looks at the
+    shape of the fluctuations. This holds as long as the shifted/rescaled
+    data is still resolvable in floating point arithmetic.
+    """
+    np.random.seed(42)
+    data = np.random.randn(2000)
+    nvals = [8, 16, 32, 64, 128, 256]
+    reference = nolds.dfa(data, nvals=nvals, fit_exp="poly")
+    for shift in [0.0, 1e3, 1e6, -1e6]:
+      for scale in [1.0, 1e-3, 1e3]:
+        shifted = data * scale + shift
+        h = nolds.dfa(shifted, nvals=nvals, fit_exp="poly")
+        # tolerance accounts for the limited resolution of the shifted data
+        # (shift * machine_epsilon / scale), not for any pseudo fluctuation
+        self.assertLess(abs(h - reference) / abs(reference), 1e-6,
+                        "shift {} scale {} changed h from {} to {}".format(
+                          shift, scale, reference, h))
+
+  def test_dfa_resolves_small_fluctuations(self):
+    """Test hypothesis: Arbitrarily small but resolvable fluctuations give the same exponent.
+
+    Rescaling the input by tiny factors must not make the fluctuation
+    underflow to zero (which would previously be filtered out silently).
+    """
+    np.random.seed(7)
+    data = np.random.randn(2000)
+    nvals = [8, 16, 32, 64, 128, 256]
+    reference = nolds.dfa(data, nvals=nvals, fit_exp="poly")
+    for scale in [1e-30, 1e-150, 1e-300]:
+      h = nolds.dfa(data * scale, nvals=nvals, fit_exp="poly")
+      self.assertLess(abs(h - reference) / abs(reference), 1e-9,
+                      "scale {} changed h from {} to {}".format(
+                        scale, reference, h))
+
+  def test_dfa_debug_data_consistent_with_exponent(self):
+    """Test hypothesis: The debug data yields exactly the same exponent.
+
+    The fluctuations returned with ``debug_data=True`` must be the same
+    values that were used for the line fit, i.e. fitting log(F(n)) against
+    log(n) must reproduce the returned exponent.
+    """
+    np.random.seed(13)
+    data = np.random.randn(3000)
+    nvals = [8, 16, 32, 64, 128, 256]
+    h, (log_n, log_f, poly) = nolds.dfa(data, nvals=nvals, fit_exp="poly",
+                                        debug_data=True)
+    refit = np.polyfit(log_n, log_f, 1)
+    self.assertAlmostEqual(h, refit[0], places=12)
+    self.assertAlmostEqual(h, poly[0], places=12)
+    self.assertTrue(np.all(log_n == np.log(np.array(nvals, dtype=float))))
+
 
 
 class TestNoldsCorrDim(unittest.TestCase):

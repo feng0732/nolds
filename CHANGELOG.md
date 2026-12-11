@@ -10,6 +10,8 @@ and this project adheres to [Semantic Versioning](http://semver.org/).
 ### Changed
 ### Fixed
 
+* `dfa` no longer reports a spurious exponent for constant signals. Previously, rounding errors in the mean could leave a tiny residual that the cumulative sum turned into a pseudo-fluctuation, yielding an exponent that depended on the value of the constant. Constant signals (and any other signal without a measurable fluctuation) now consistently return `nan` and emit a warning. Additionally, the profile is now centered on the median and rescaled by an exact power of two, which makes the result invariant under shifts and rescalings of the input (as long as the data is representable) and avoids overflow/underflow for very small fluctuations.
+
 ## [0.6.2]
 
 ### Fixed
