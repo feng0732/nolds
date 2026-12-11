@@ -1872,7 +1872,11 @@ def corr_dim(data, emb_dim, lag=1, rvals=None, dist=rowwise_euclidean,
   Explanation of the algorithm:
     The Grassberger-Procaccia algorithm calculates C(r) for a range of
     different r and then fits a straight line into the plot of log(C(r))
-    versus log(r).
+    versus log(r). Only pairs of distinct points of the orbit are counted,
+    since self-matches would otherwise make C(r) nonzero even at scales
+    where no two distinct points are close to each other. If less than two
+    values of r yield a nonzero correlation sum, no line can be fitted and
+    NaN is returned.
 
     This version of the algorithm is created for one-dimensional (scalar) time
     series. Therefore, before calculating C(r), a delay embedding of the time
@@ -1944,33 +1948,47 @@ def corr_dim(data, emb_dim, lag=1, rvals=None, dist=rowwise_euclidean,
     rvals = logarithmic_r(0.1 * sd, 0.5 * sd, 1.03)
   orbit = delay_embedding(data, emb_dim, lag=lag)
   n = len(orbit)
-  dists = np.zeros((len(orbit), len(orbit)), dtype=np.float64)
-  for i in range(len(orbit)):
+  rvals = np.asarray(rvals, dtype=np.float64)
+  # Count the pairs of *distinct* sampling positions (i < j) whose distance
+  # is at most r for each r in rvals.
+  #
+  # NOTE: strictly speaking, [cd_1] does not specify to exclude self-matches
+  # however, since both [cd_2] and [cd_3] specify to only compare i with j != i
+  # or j > i respectively, it is safe to assume that this was an oversight in
+  # [cd_1]. Self-matches (i == j) have distance zero and would otherwise be
+  # counted for every r > 0, adding a constant offset of 1/(n-1) to C(r) even
+  # when all distinct points of the orbit are far apart. This would bias the
+  # estimated correlation dimension, so they are excluded here.
+  #
+  # The counts are accumulated row by row to avoid storing the full n x n
+  # distance matrix, which would require several hundred MiB of memory for
+  # a few thousand points. Since the counts are exact integers, this yields
+  # exactly the same result as the matrix-based computation.
+  counts = np.zeros(len(rvals), dtype=np.int64)
+  for i in range(n - 1):
     # calculate distances between X_i and X_i+1, X_i+2, ... , X_n-1
-    # NOTE: strictly speaking, [cd_1] does not specify to exclude self-matches
-    # however, since both [cd_2] and [cd_3] specify to only compare i with j != i
-    # or j > i respectively, it is safe to assume that this was an oversight in
-    # [cd_1]
     d = dist(orbit[i+1:], orbit[i])
-    dists[i+1:,i] = d  # fill column i
-    dists[i,i+1:] = d  # fill row i
-  csums = []
-  for r in rvals:
-    # NOTE: The [cd_1] and [cd_2] both use the factor 1/N^2 here.
-    # However, since we only use these values to fit a line in a log-log plot
-    # any multiplicative constant doesn't change the result since it will
-    # only result in an offset on the y-axis. Also, [cd_3] has a point here
-    # in that if we exclude self-matches in the numerator, it makes sense to
-    # also exclude self-matches from the denominator.
-    s = 1.0 / (n * (n - 1)) * np.sum(dists <= r)
-    csums.append(s)
-  csums = np.array(csums)
+    counts += np.sum(d[:, np.newaxis] <= rvals[np.newaxis, :], axis=0)
+  # NOTE: The [cd_1] and [cd_2] both use the factor 1/N^2 here.
+  # However, since we only use these values to fit a line in a log-log plot
+  # any multiplicative constant doesn't change the result since it will
+  # only result in an offset on the y-axis. Also, [cd_3] has a point here
+  # in that if we exclude self-matches in the numerator, it makes sense to
+  # also exclude self-matches from the denominator. Since we count each pair
+  # of distinct points only once (i < j), we normalize by the total number
+  # of such pairs, which is n * (n - 1) / 2.
+  csums = counts / (0.5 * n * (n - 1))
   # filter zeros from csums
-  nonzero = np.where(csums != 0)
-  rvals = np.array(rvals)[nonzero]
+  nonzero = csums > 0
+  rvals = rvals[nonzero]
   csums = csums[nonzero]
-  if len(csums) == 0:
-    # all sums are zero => we cannot fit a line
+  if len(csums) < 2:
+    # we need at least two scales with a nonzero correlation sum to fit a
+    # line => clearly report that the dimension cannot be estimated
+    warnings.warn(
+      "correlation dimension cannot be estimated: less than two values of "
+      + "r yield a nonzero correlation sum (got {})".format(len(csums)),
+      RuntimeWarning)
     poly = [np.nan, np.nan]
   else:
     poly = poly_fit(np.log(rvals), np.log(csums), 1, fit=fit)

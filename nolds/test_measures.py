@@ -430,11 +430,38 @@ class TestNoldsCorrDim(unittest.TestCase):
     data = np.arange(n)
     cd = nolds.corr_dim(data, 4)
     self.assertAlmostEqual(cd, 1, delta=0.05)
-    # TODO what is the prescribed correlation dimension for random data?
+    # random (noise) data fills the whole embedding space, therefore the
+    # correlation dimension should be close to the embedding dimension
     data = np.random.random(n)
     cd = nolds.corr_dim(data, 4, fit="poly")
-    self.assertAlmostEqual(cd, 0.5, delta=0.15)
+    self.assertAlmostEqual(cd, 4, delta=0.2)
     # TODO test example for cd > 1
+
+  def test_corr_dim_distinct_points(self):
+    """Test hypothesis: The correlation integral only counts pairs of distinct points.
+
+    If all distinct points of the embedded orbit are far apart, the
+    correlation sum must be zero (and not 1/(n-1) from self-matches) for
+    radii below the minimal distance between distinct points. With no valid
+    scales left for the fit, corr_dim must clearly return NaN.
+    """
+    # orbit points are separated by 1000, so no radius < 1000 may yield a
+    # nonzero correlation sum
+    data = np.arange(200) * 1000.0
+    rvals = [1e-6, 1e-5, 1e-4]
+    with warnings.catch_warnings(record=True) as w:
+      warnings.simplefilter("always")
+      cd, (lr, lc, poly) = nolds.corr_dim(
+        data, 2, rvals=rvals, fit="poly", debug_data=True
+      )
+      self.assertTrue(np.isnan(cd))
+      self.assertTrue(np.isnan(poly[0]))
+      self.assertEqual(len(lc), 0)  # no nonzero correlation sums
+      self.assertEqual(len(w), 1)  # exactly one clear warning
+    # with radii that cover the true distances, the points lie on a line
+    cd = nolds.corr_dim(data, 2, rvals=nolds.logarithmic_r(1, 1e5, 2),
+                        fit="poly")
+    self.assertAlmostEqual(cd, 1, delta=0.1)
 
   def test_lorenz(self):
     """Test hypothesis: We get correct values for estimating the correlation dimension of the Lorenz system.
@@ -561,7 +588,7 @@ class RegressionTests(unittest.TestCase):
     """Test hypothesis: The exact output of corr_dim() with `fit=poly` on random data hasn't changed since the last version."""
     data = datasets.load_qrandom()[:1000]
     cd = nolds.corr_dim(data, emb_dim=5, lag=1, rvals=None, dist=nolds.rowwise_euclidean, fit="poly")
-    self.assertAlmostEqual(1.303252839255068, cd, places=14)
+    self.assertAlmostEqual(2.060620530231353, cd, places=14)
 
   @unittest.skipUnless(SCIPY_AVAILABLE, "Tests with RANSAC require scipy.")
   def test_corr_dim_RANSAC(self):
@@ -573,7 +600,7 @@ class RegressionTests(unittest.TestCase):
     # usa a too wide range for rvals to give RANSAC something to do ;)
     rvals = nolds.logarithmic_r(0.01 * sd, 2 * sd, 1.03)
     cd = nolds.corr_dim(data, emb_dim=5, lag=1, rvals=rvals, dist=nolds.rowwise_euclidean, fit="RANSAC")
-    self.assertAlmostEqual(0.44745494643404665, cd, places=14)
+    self.assertAlmostEqual(2.0873553328325514, cd, places=14)
 
   def test_lyap_e(self):
     """Test hypothesis: The exact output of lyap_e() on random data hasn't changed since the last version."""
